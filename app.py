@@ -14,7 +14,6 @@ from config import (
     SAMPLE_WORDS,
 )
 from evaluator import (
-    analyze_fluency,
     check_tamil_spelling,
     compare_acoustics,
     decode_audio_pcm,
@@ -245,21 +244,12 @@ def render_teacher_card(teacher: dict) -> None:
     with st.container(border=True):
         st.markdown("#### Teacher Benchmark")
         is_ready = teacher["script_valid"] and teacher["spelling_valid"]
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric(
-                label="Tamil Script Purity",
-                value=f"{teacher['purity']}%",
-                delta=teacher["status"],
-                delta_color="normal" if is_ready else "inverse",
-            )
-        with col2:
-            st.metric(
-                label="Active Speech",
-                value=f"{teacher['speech_duration_s']}s",
-                delta=teacher["fluency_status"],
-                delta_color="off",
-            )
+        st.metric(
+            label="Tamil Script Purity",
+            value=f"{teacher['purity']}%",
+            delta=teacher["status"],
+            delta_color="normal" if is_ready else "inverse",
+        )
 
         if not teacher["script_valid"]:
             st.warning(teacher["message"])
@@ -335,9 +325,6 @@ def render_student_card(student: dict) -> None:
                 st.markdown(f"**Student Said:** {heard}")
             render_syllable_chips(segment_tamil_graphemes(student["target"]))
 
-        st.caption(
-            f"Audio Fluency: {student['fluency_status']} ({student['speech_duration_s']}s active speech)"
-        )
         st.markdown(f"**Diagnosis:** {student['characteristics']}")
 
         st.markdown("**How to Pronounce Correctly**")
@@ -457,13 +444,11 @@ def main() -> None:
         if teacher_data is None or student_data is None:
             st.warning("Provide both Teacher and Student recordings before evaluating.")
         else:
-            with st.spinner("Analyzing pronunciation, accent, wording, and fluency..."):
+            with st.spinner("Analyzing pronunciation, accent, and wording..."):
                 embeddings = st.session_state["embeddings"]
                 try:
                     t_samples = decode_audio_pcm(teacher_data["audio_bytes"], teacher_data["suffix"])
                     s_samples = decode_audio_pcm(student_data["audio_bytes"], student_data["suffix"])
-                    t_fluency = analyze_fluency(t_samples)
-                    s_fluency = analyze_fluency(s_samples)
 
                     t_key = teacher_data["cache_key"]
                     s_key = student_data["cache_key"]
@@ -481,18 +466,15 @@ def main() -> None:
                         student_emb=embeddings[s_key],
                     )
                 except (OSError, RuntimeError, ValueError):
-                    t_fluency = None
-                    s_fluency = None
                     acoustic = None
 
                 st.session_state["evaluation"] = {
-                    "teacher": evaluate_teacher(teacher_data["transcript"], fluency=t_fluency),
+                    "teacher": evaluate_teacher(teacher_data["transcript"]),
                     "student": evaluate_pronunciation(
                         student_data["transcript"],
                         teacher_data["transcript"],
                         mode=eval_mode,
                         acoustic=acoustic,
-                        fluency=s_fluency,
                     ),
                 }
                 st.session_state["eval_signature"] = current_signature

@@ -141,6 +141,54 @@ def _trim_silence(
     return samples[start:end]
 
 
+def _trim_speech_core(
+    samples: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    pad_s: float = 0.04,
+) -> np.ndarray:
+    frame_len = int(0.025 * sample_rate)
+    hop = int(0.010 * sample_rate)
+    if samples.size < frame_len:
+        return samples
+
+    frames = _frame_signal(samples, frame_len, hop)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    peak = float(np.max(rms))
+    if peak < 0.008:
+        return samples
+
+    # Isolate real speech from leading/trailing breaths and mic clicks before DTW
+    noise_floor = float(np.percentile(rms, 30))
+    threshold = max(0.008, noise_floor * 3.0, peak * 0.28)
+    active_idx = np.flatnonzero(rms > threshold)
+    if active_idx.size == 0:
+        return samples
+
+    islands: list[tuple[int, int]] = []
+    start = int(active_idx[0])
+    prev = start
+    for idx in active_idx[1:]:
+        idx_int = int(idx)
+        if idx_int - prev > 30:
+            islands.append((start, prev))
+            start = idx_int
+        prev = idx_int
+    islands.append((start, prev))
+
+    speech_islands = [
+        (s, e)
+        for (s, e) in islands
+        if (e - s + 1) >= 4 and float(np.max(rms[s : e + 1])) >= peak * 0.45
+    ]
+    if not speech_islands:
+        speech_islands = islands
+
+    pad = int(pad_s * sample_rate)
+    s_idx = max(0, speech_islands[0][0] * hop - pad)
+    e_idx = min(samples.size, speech_islands[-1][1] * hop + frame_len + pad)
+    return samples[s_idx:e_idx]
+
+
 def _prepare_asr_audio(
     samples: np.ndarray,
     sample_rate: int = SAMPLE_RATE,
@@ -188,9 +236,18 @@ def extract_phonetic_embeddings(asr_pipe, samples: np.ndarray) -> np.ndarray | N
     if asr_pipe is None or samples.size == 0:
         return None
 
-    audio_array = _prepare_asr_audio(samples, cushion_s=0.0)
-    if audio_array.size < int(0.05 * SAMPLE_RATE):
+    trimmed = _trim_speech_core(samples, pad_s=0.04)
+    max_samples = MAX_AUDIO_SECONDS * SAMPLE_RATE
+    if trimmed.size > max_samples:
+        trimmed = trimmed[:max_samples]
+    if trimmed.size < int(0.05 * SAMPLE_RATE):
         return None
+
+    centered = trimmed - float(np.mean(trimmed))
+    peak_abs = float(np.max(np.abs(centered)))
+    if peak_abs < 0.004:
+        return None
+    audio_array = np.ascontiguousarray(centered * (0.90 / peak_abs), dtype=np.float32)
 
     feature_extractor = getattr(asr_pipe, "feature_extractor", None)
     model = getattr(asr_pipe, "model", None)
@@ -307,11 +364,11 @@ def _extract_mfcc(samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.nda
     n_mels = 26
 
     if samples.size < frame_len:
-        return np.empty((0, 36), dtype=np.float32)
+        return np.empty((0, 24), dtype=np.float32)
 
-    samples = _trim_silence(samples, sample_rate=sample_rate, pad_s=0.0)
+    samples = _trim_speech_core(samples, sample_rate=sample_rate, pad_s=0.02)
     if samples.size < frame_len:
-        return np.empty((0, 36), dtype=np.float32)
+        return np.empty((0, 24), dtype=np.float32)
 
     emphasized = np.append(samples[0], samples[1:] - 0.97 * samples[:-1])
     frames = _frame_signal(emphasized, frame_len, hop) * np.hamming(frame_len)
@@ -326,16 +383,12 @@ def _extract_mfcc(samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.nda
     dct_basis = np.cos(np.pi * (n + 0.5) * k / n_mels)
     mfcc = log_mel @ dct_basis
 
+    # Partial mean removal cancels static mic/channel bias while preserving vowel timbre on short words
     if mfcc.shape[0] > 1:
-        mean = np.mean(mfcc, axis=0, keepdims=True)
-        std = np.std(mfcc, axis=0, keepdims=True)
-        std = np.where(std < 1e-6, 1.0, std)
-        mfcc = (mfcc - mean) / std
+        mfcc = mfcc - 0.50 * np.mean(mfcc, axis=0, keepdims=True)
 
-    # Emphasize delta and delta-delta articulation dynamics to reduce speaker pitch bias
     delta1 = _delta_features(mfcc)
-    delta2 = _delta_features(delta1)
-    combined = np.concatenate([0.5 * mfcc, delta1, delta2], axis=1)
+    combined = np.concatenate([mfcc, 0.40 * delta1], axis=1)
 
     if combined.shape[0] > MAX_DTW_FRAMES:
         idx = np.linspace(0, combined.shape[0] - 1, MAX_DTW_FRAMES, dtype=int)
@@ -395,16 +448,16 @@ def compare_acoustics(
         and teacher_emb.shape[0] >= 2
         and student_emb.shape[0] >= 2
     ):
-        # Partial temporal mean removal cancels speaker/mic bias without collapsing short vowels
-        t_centered = teacher_emb - 0.70 * np.mean(teacher_emb, axis=0, keepdims=True)
-        s_centered = student_emb - 0.70 * np.mean(student_emb, axis=0, keepdims=True)
+        # Light temporal mean removal cancels speaker/mic bias without collapsing short words
+        t_centered = teacher_emb - 0.35 * np.mean(teacher_emb, axis=0, keepdims=True)
+        s_centered = student_emb - 0.35 * np.mean(student_emb, axis=0, keepdims=True)
         if np.linalg.norm(t_centered) > 1e-6 and np.linalg.norm(s_centered) > 1e-6:
             emb_score = _dtw_cosine_score(t_centered, s_centered)
         else:
             emb_score = _dtw_cosine_score(teacher_emb, student_emb)
 
     if emb_score is not None and mfcc_score is not None:
-        score = round(0.65 * emb_score + 0.35 * mfcc_score, 1)
+        score = round(0.70 * emb_score + 0.30 * mfcc_score, 1)
     elif emb_score is not None:
         score = emb_score
     elif mfcc_score is not None:
@@ -645,7 +698,6 @@ def _analyze_pronunciation(
     wording_match: bool,
     diglossia_accepted: bool,
     acoustic: dict | None,
-    fluency: dict | None,
 ) -> tuple[str, list[str]]:
     compact_spoken = _compact_tamil(spoken)
     compact_target = _compact_tamil(target)
@@ -703,16 +755,12 @@ def _analyze_pronunciation(
         elif diff > 0:
             notes.append("Extra syllables or trailing sounds detected.")
             steps.append(
-                f"Say '{target}' smoothly in one breath without extra trailing sounds: {syllable_guide}."
+                f"Say '{target}' smoothly without extra trailing sounds: {syllable_guide}."
             )
 
         if not notes:
             notes.append("Minor syllable articulation difference compared to the Teacher.")
             steps.append(f"Correct word is '{target}' — repeat cleanly syllable by syllable: {syllable_guide}.")
-
-    if fluency and fluency.get("pause_count", 0) >= 2:
-        notes.append(f"Choppy pacing ({fluency['pause_count']} mid-utterance pauses detected).")
-        steps.append(f"Speak '{target}' smoothly in one breath without pausing between syllables.")
 
     return "; ".join(notes), steps
 
@@ -858,7 +906,6 @@ def evaluate_pronunciation(
         wording_match,
         diglossia_accepted,
         acoustic,
-        fluency,
     )
 
     return {
